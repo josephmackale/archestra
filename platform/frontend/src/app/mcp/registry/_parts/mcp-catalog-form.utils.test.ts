@@ -1,11 +1,206 @@
 import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 import {
   buildCloneFormValues,
+  parseMcpJsonConfigToFormValues,
   transformCatalogItemToFormValues,
   transformExternalCatalogToFormValues,
   transformFormToApiData,
 } from "./mcp-catalog-form.utils";
 
+describe("parseMcpJsonConfigToFormValues", () => {
+  it("prefills a local server from Claude-style mcpServers JSON", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        mcpServers: {
+          github: {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-github"],
+            env: {
+              // biome-ignore lint/suspicious/noTemplateCurlyInString: MCP input references intentionally use ${input:name} literal syntax.
+              GITHUB_PERSONAL_ACCESS_TOKEN: "${input:github_token}",
+              LOG_LEVEL: "debug",
+            },
+          },
+        },
+        inputs: [
+          {
+            id: "github_token",
+            type: "promptString",
+            description: "GitHub personal access token",
+            password: true,
+          },
+        ],
+      }),
+    );
+
+    expect(values.name).toBe("github");
+    expect(values.serverType).toBe("local");
+    expect(values.localConfig?.command).toBe("npx");
+    expect(values.localConfig?.arguments).toBe(
+      "-y\n@modelcontextprotocol/server-github",
+    );
+    expect(values.localConfig?.environment).toEqual([
+      expect.objectContaining({
+        key: "GITHUB_PERSONAL_ACCESS_TOKEN",
+        type: "secret",
+        value: "",
+        promptOnInstallation: true,
+        required: true,
+        description: "GitHub personal access token",
+      }),
+      expect.objectContaining({
+        key: "LOG_LEVEL",
+        type: "plain_text",
+        value: "debug",
+        promptOnInstallation: false,
+      }),
+    ]);
+  });
+
+  it("supports arguments as an alias for args", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        mcpServers: {
+          filesystem: {
+            command: "node",
+            arguments: ["server.js", "--verbose"],
+          },
+        },
+      }),
+    );
+
+    expect(values.localConfig?.arguments).toBe("server.js\n--verbose");
+  });
+
+  it("prefills a remote server from servers JSON", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        servers: {
+          context7: {
+            url: "https://mcp.context7.com/mcp",
+          },
+        },
+      }),
+    );
+
+    expect(values.name).toBe("context7");
+    expect(values.serverType).toBe("remote");
+    expect(values.serverUrl).toBe("https://mcp.context7.com/mcp");
+    expect(values.localConfig).toBeUndefined();
+  });
+
+  it("prefills prompted remote headers from inputs references", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        servers: {
+          linear: {
+            url: "https://mcp.linear.app/mcp",
+            headers: {
+              // biome-ignore lint/suspicious/noTemplateCurlyInString: MCP input references intentionally use ${input:name} literal syntax.
+              Authorization: "Bearer ${input:linear_api_key}",
+              "x-team-id": "team-123",
+            },
+          },
+        },
+        inputs: [
+          {
+            id: "linear_api_key",
+            type: "promptString",
+            description: "Linear API key",
+            password: true,
+          },
+        ],
+      }),
+    );
+
+    expect(values.serverType).toBe("remote");
+    expect(values.authMethod).toBe("bearer");
+    expect(values.includeBearerPrefix).toBe(true);
+    expect(values.authHeaderName).toBe("");
+    expect(values.additionalHeaders).toEqual([
+      expect.objectContaining({
+        headerName: "x-team-id",
+        promptOnInstallation: false,
+        value: "team-123",
+        sensitive: false,
+      }),
+    ]);
+  });
+
+  it("prefills a top-level single-server config with placeholder env values", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        sonarqube: {
+          command: "docker",
+          args: ["run", "--rm", "mcp/sonarqube"],
+          env: {
+            SONARQUBE_TOKEN: "<token>",
+            SONARQUBE_ORG: "<org>",
+          },
+        },
+      }),
+    );
+
+    expect(values.name).toBe("sonarqube");
+    expect(values.serverType).toBe("local");
+    expect(values.localConfig?.command).toBe("docker");
+    expect(values.localConfig?.arguments).toBe("run\n--rm\nmcp/sonarqube");
+    expect(values.localConfig?.environment).toEqual([
+      expect.objectContaining({
+        key: "SONARQUBE_TOKEN",
+        type: "secret",
+        value: "",
+        promptOnInstallation: true,
+        required: true,
+        description: "Replace <token>",
+      }),
+      expect.objectContaining({
+        key: "SONARQUBE_ORG",
+        type: "plain_text",
+        value: "",
+        promptOnInstallation: true,
+        required: true,
+        description: "Replace <org>",
+      }),
+    ]);
+  });
+
+  it("prefills placeholder remote headers as prompted values", () => {
+    const values = parseMcpJsonConfigToFormValues(
+      JSON.stringify({
+        servers: {
+          api: {
+            url: "https://example.com/mcp",
+            headers: {
+              Authorization: "Bearer YOUR_TOKEN_HERE",
+              "x-org-id": "<org>",
+            },
+          },
+        },
+      }),
+    );
+
+    expect(values.serverType).toBe("remote");
+    expect(values.authMethod).toBe("bearer");
+    expect(values.includeBearerPrefix).toBe(true);
+    expect(values.additionalHeaders).toEqual([
+      expect.objectContaining({
+        headerName: "x-org-id",
+        promptOnInstallation: true,
+        value: "",
+        required: true,
+        sensitive: false,
+        description: "Replace <org>",
+      }),
+    ]);
+  });
+
+  it("throws a helpful error for invalid JSON", () => {
+    expect(() => parseMcpJsonConfigToFormValues("{")).toThrow(
+      "Paste valid JSON MCP config.",
+    );
+  });
+});
 describe("transformFormToApiData", () => {
   it("maps custom auth and additional headers into userConfig", () => {
     const values: McpCatalogFormValues = {

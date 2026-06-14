@@ -7,6 +7,7 @@ import { FormDialog } from "@/components/form-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogStickyFooter } from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
 import {
   useCreateInternalMcpCatalogItem,
   useInternalMcpCatalog,
@@ -14,7 +15,10 @@ import {
 import { ArchestraCatalogTab } from "./archestra-catalog-tab";
 import { McpCatalogForm } from "./mcp-catalog-form";
 import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
-import { transformFormToApiData } from "./mcp-catalog-form.utils";
+import {
+  parseMcpJsonConfigToFormValues,
+  transformFormToApiData,
+} from "./mcp-catalog-form.utils";
 
 type CatalogItem =
   archestraApiTypes.GetInternalMcpCatalogResponses["200"][number];
@@ -29,7 +33,7 @@ interface CreateCatalogDialogProps {
   clonedFrom?: string;
 }
 
-type WizardStep = "form" | "catalog-browse";
+type WizardStep = "form" | "catalog-browse" | "json-paste";
 
 export function CreateCatalogDialog({
   isOpen,
@@ -42,6 +46,8 @@ export function CreateCatalogDialog({
   const [prefilledValues, setPrefilledValues] = useState<
     McpCatalogFormValues | undefined
   >(undefined);
+  const [pastedConfig, setPastedConfig] = useState("");
+  const [pasteError, setPasteError] = useState<string | null>(null);
   const createMutation = useCreateInternalMcpCatalogItem();
   const { data: catalogItems } = useInternalMcpCatalog();
 
@@ -58,6 +64,8 @@ export function CreateCatalogDialog({
   const handleClose = () => {
     setStep("form");
     setPrefilledValues(undefined);
+    setPastedConfig("");
+    setPasteError(null);
     onClose();
   };
 
@@ -79,6 +87,21 @@ export function CreateCatalogDialog({
     setStep("form");
   };
 
+  const handleImportPastedConfig = () => {
+    try {
+      const formValues = parseMcpJsonConfigToFormValues(pastedConfig);
+      setPrefilledValues(formValues);
+      setPasteError(null);
+      setStep("form");
+    } catch (error) {
+      setPasteError(
+        error instanceof Error
+          ? error.message
+          : "Could not parse the pasted MCP config.",
+      );
+    }
+  };
+
   const footer = ({ hasBlockingErrors }: { hasBlockingErrors: boolean }) => (
     <DialogStickyFooter className="mt-0">
       <Button variant="outline" onClick={handleClose} type="button">
@@ -94,15 +117,29 @@ export function CreateCatalogDialog({
   );
 
   const catalogButton = (
-    <Button
-      type="button"
-      variant="outline"
-      className="w-full"
-      onClick={() => setStep("catalog-browse")}
-    >
-      <Search className="h-4 w-4" />
-      Select from Online Catalog
-    </Button>
+    <div className="grid gap-2 sm:grid-cols-2">
+      <Button
+        type="button"
+        variant="outline"
+        className="w-full"
+        onClick={() => setStep("catalog-browse")}
+      >
+        <Search className="h-4 w-4" />
+        Select from Online Catalog
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        className="w-full"
+        onClick={() => {
+          setPasteError(null);
+          setStep("json-paste");
+        }}
+      >
+        <Copy className="h-4 w-4" />
+        Paste MCP JSON
+      </Button>
+    </div>
   );
 
   return (
@@ -112,7 +149,7 @@ export function CreateCatalogDialog({
         if (!open) handleClose();
       }}
       title={
-        step === "catalog-browse" ? (
+        step === "catalog-browse" || step === "json-paste" ? (
           <button
             type="button"
             onClick={() => setStep("form")}
@@ -128,7 +165,9 @@ export function CreateCatalogDialog({
       description={
         step === "form"
           ? "Once you add an MCP server here, it will be available for installation."
-          : "Select a server from the online catalog to pre-fill the form."
+          : step === "catalog-browse"
+            ? "Select a server from the online catalog to pre-fill the form."
+            : "Paste a JSON MCP server config to pre-fill command, arguments, URL, and environment variables."
       }
       size="large"
     >
@@ -161,6 +200,61 @@ export function CreateCatalogDialog({
             onSelectServer={handleSelectFromCatalog}
           />
         </DialogBody>
+      )}
+
+      {step === "json-paste" && (
+        <>
+          <DialogBody className="space-y-4 pt-3">
+            <Textarea
+              value={pastedConfig}
+              onChange={(event) => {
+                setPastedConfig(event.target.value);
+                setPasteError(null);
+              }}
+              className="min-h-80 font-mono text-sm"
+              placeholder={`{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "\${input:github_token}"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "id": "github_token",
+      "type": "promptString",
+      "description": "GitHub personal access token",
+      "password": true
+    }
+  ]
+}`}
+            />
+            {pasteError && (
+              <Alert variant="destructive">
+                <AlertDescription>{pasteError}</AlertDescription>
+              </Alert>
+            )}
+          </DialogBody>
+          <DialogStickyFooter className="mt-0">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setStep("form")}
+            >
+              Back
+            </Button>
+            <Button
+              type="button"
+              onClick={handleImportPastedConfig}
+              disabled={pastedConfig.trim().length === 0}
+            >
+              Import Config
+            </Button>
+          </DialogStickyFooter>
+        </>
       )}
     </FormDialog>
   );

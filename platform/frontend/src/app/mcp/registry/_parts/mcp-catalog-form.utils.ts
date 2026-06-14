@@ -11,6 +11,395 @@ import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 
 type McpCatalogApiData =
   archestraApiTypes.CreateInternalMcpCatalogItemData["body"];
+type UnknownRecord = Record<string, unknown>;
+
+type PastedInputConfig = {
+  id: string;
+  description?: string;
+  password?: boolean;
+  required?: boolean;
+};
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function getStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) =>
+        entry === null || entry === undefined ? "" : String(entry),
+      )
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  }
+
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value
+      .split("\n")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  }
+
+  return [];
+}
+
+function slugifyMcpName(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function inputConfigsById(parsed: UnknownRecord) {
+  const inputs = Array.isArray(parsed.inputs) ? parsed.inputs : [];
+  const byId = new Map<string, PastedInputConfig>();
+
+  for (const input of inputs) {
+    if (!isRecord(input)) continue;
+
+    const id = getString(input.id);
+    if (!id) continue;
+
+    byId.set(id, {
+      id,
+      description:
+        getString(input.description) ??
+        getString(input.title) ??
+        getString(input.label),
+      password: input.password === true,
+      required: input.required !== false,
+    });
+  }
+
+  return byId;
+}
+
+function getInputReference(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+
+  const match = value.match(/^\$\{input:([^}]+)\}$/);
+  return match?.[1];
+}
+
+function isPlaceholderValue(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+
+  return (
+    /^<[^>\s][^>]*>$/.test(trimmed) ||
+    /^(YOUR|REPLACE|INSERT|PASTE)[A-Z0-9_-]*(_HERE)?$/i.test(trimmed) ||
+    /^your[-_\s]?[a-z0-9_-]+$/i.test(trimmed)
+  );
+}
+
+function placeholderDescription(value: unknown): string {
+  return typeof value === "string" && value.trim().length > 0
+    ? `Replace ${value.trim()}`
+    : "";
+}
+
+function looksLikeServerConfig(value: UnknownRecord): boolean {
+  return Boolean(
+    getString(value.command) ||
+      getString(value.url) ||
+      getString(value.serverUrl) ||
+      getString(value.server_url) ||
+      value.args !== undefined ||
+      value.arguments !== undefined ||
+      value.env !== undefined ||
+      value.environment !== undefined ||
+      value.headers !== undefined,
+  );
+}
+
+function inferPromptedValueType(
+  key: string,
+  value: unknown,
+  input?: PastedInputConfig,
+) {
+  const combined = `${key} ${String(value ?? "")}`;
+  return input?.password ||
+    /token|secret|password|api[_-]?key|access[_-]?key/i.test(combined)
+    ? ("secret" as const)
+    : ("plain_text" as const);
+}
+
+function mapEnvironment(
+  env: unknown,
+  inputsById: Map<string, PastedInputConfig>,
+): NonNullable<McpCatalogFormValues["localConfig"]>["environment"] {
+  if (!isRecord(env)) return [];
+
+  return Object.entries(env).map(([key, value]) => {
+    const inputId = getInputReference(value);
+    const isPlaceholder = !inputId && isPlaceholderValue(value);
+    const input = inputId ? inputsById.get(inputId) : undefined;
+
+    if (inputId || isPlaceholder) {
+      return {
+        key,
+        type: inferPromptedValueType(key, value, input),
+        value: "",
+        promptOnInstallation: true,
+        required: input?.required ?? true,
+        description:
+          input?.description ??
+          (isPlaceholder ? placeholderDescription(value) : ""),
+      };
+    }
+
+    return {
+      key,
+      type: inferPromptedValueType(key, value),
+      value: value === null || value === undefined ? "" : String(value),
+      promptOnInstallation: false,
+      required: false,
+      description: "",
+    };
+  });
+}
+
+function mapRemoteHeaders(
+  headers: unknown,
+  inputsById: Map<string, PastedInputConfig>,
+) {
+  if (!isRecord(headers)) {
+    return {
+      authMethod: "none" as const,
+      includeBearerPrefix: true,
+      authHeaderName: "",
+      additionalHeaders: [],
+    };
+  }
+
+  let authMethod: McpCatalogFormValues["authMethod"] = "none";
+  let includeBearerPrefix = true;
+  let authHeaderName = "";
+
+  const additionalHeaders: NonNullable<
+    McpCatalogFormValues["additionalHeaders"]
+  > = [];
+
+  for (const [headerName, rawValue] of Object.entries(headers)) {
+    const headerNameLower = headerName.toLowerCase();
+    const value = typeof rawValue === "string" ? rawValue : String(rawValue);
+    const bearerInputMatch = value.match(/^Bearer\s+\$\{input:([^}]+)\}$/i);
+    const bearerValueMatch = value.match(/^Bearer\s+(.+)$/i);
+    const inputId = bearerInputMatch?.[1] ?? getInputReference(rawValue);
+    const authValue = bearerValueMatch?.[1]?.trim();
+    const isPlaceholder =
+      !inputId &&
+      (isPlaceholderValue(rawValue) || isPlaceholderValue(authValue));
+    const input = inputId ? inputsById.get(inputId) : undefined;
+
+    if (
+      headerNameLower === "authorization" &&
+      (bearerInputMatch || (bearerValueMatch && isPlaceholder))
+    ) {
+      authMethod = "bearer";
+      includeBearerPrefix = true;
+      authHeaderName = "";
+      continue;
+    }
+
+    if (headerNameLower === "authorization" && inputId) {
+      authMethod = "bearer";
+      includeBearerPrefix = false;
+      authHeaderName = "";
+      continue;
+    }
+
+    if (headerNameLower === "authorization" && isPlaceholder) {
+      authMethod = "bearer";
+      includeBearerPrefix = false;
+      authHeaderName = "";
+      continue;
+    }
+
+    additionalHeaders.push({
+      headerName,
+      promptOnInstallation: Boolean(inputId || isPlaceholder),
+      required: input?.required ?? Boolean(inputId || isPlaceholder),
+      value: inputId || isPlaceholder ? "" : value,
+      description:
+        input?.description ??
+        (isPlaceholder ? placeholderDescription(rawValue) : ""),
+      includeBearerPrefix: false,
+      sensitive:
+        inputId || isPlaceholder
+          ? inferPromptedValueType(headerName, rawValue, input) === "secret"
+          : false,
+    });
+  }
+
+  return {
+    authMethod,
+    includeBearerPrefix,
+    authHeaderName,
+    additionalHeaders,
+  };
+}
+
+function firstServerConfig(parsed: UnknownRecord) {
+  const serverMap = isRecord(parsed.mcpServers)
+    ? parsed.mcpServers
+    : isRecord(parsed.servers)
+      ? parsed.servers
+      : undefined;
+
+  if (serverMap) {
+    const entry = Object.entries(serverMap).find(([, value]) =>
+      isRecord(value),
+    );
+
+    if (!entry || !isRecord(entry[1])) {
+      throw new Error("No MCP server config found in the pasted JSON.");
+    }
+
+    return {
+      name: entry[0],
+      config: entry[1],
+    };
+  }
+
+  const topLevelServerEntry = Object.entries(parsed).find(
+    ([key, value]) =>
+      ![
+        "archestra_config",
+        "author",
+        "category",
+        "evaluation_model",
+        "framework",
+        "inputs",
+        "last_scraped_at",
+        "oauth_config",
+        "quality_score",
+        "raw_dependencies",
+        "readme",
+        "server",
+        "user_config",
+      ].includes(key) &&
+      isRecord(value) &&
+      looksLikeServerConfig(value),
+  );
+
+  if (topLevelServerEntry && isRecord(topLevelServerEntry[1])) {
+    return {
+      name: topLevelServerEntry[0],
+      config: topLevelServerEntry[1],
+    };
+  }
+
+  if (isRecord(parsed.server)) {
+    return {
+      name: getString(parsed.name) ?? "custom-mcp-server",
+      config: {
+        ...parsed.server,
+        description: parsed.description,
+        display_name: parsed.display_name,
+      },
+    };
+  }
+
+  return {
+    name: getString(parsed.name) ?? "custom-mcp-server",
+    config: parsed,
+  };
+}
+
+export function parseMcpJsonConfigToFormValues(
+  rawConfig: string,
+): McpCatalogFormValues {
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(rawConfig);
+  } catch {
+    throw new Error("Paste valid JSON MCP config.");
+  }
+
+  if (!isRecord(parsed)) {
+    throw new Error("MCP config must be a JSON object.");
+  }
+
+  const inputsById = inputConfigsById(parsed);
+  const { name: serverName, config: serverConfig } = firstServerConfig(parsed);
+
+  const command = getString(serverConfig.command);
+  const args = getStringArray(serverConfig.args ?? serverConfig.arguments);
+  const url =
+    getString(serverConfig.url) ??
+    getString(serverConfig.serverUrl) ??
+    getString(serverConfig.server_url);
+
+  const technicalName = slugifyMcpName(
+    getString(serverConfig.name) ?? serverName,
+  );
+
+  const serverType =
+    getString(serverConfig.type) === "remote" || (!command && Boolean(url))
+      ? ("remote" as const)
+      : ("local" as const);
+
+  const remoteAuth = mapRemoteHeaders(serverConfig.headers, inputsById);
+
+  return {
+    name: technicalName || "custom-mcp-server",
+    description:
+      getString(serverConfig.description) ??
+      getString(serverConfig.display_name) ??
+      "",
+    icon: null,
+    serverType,
+    multitenant: false,
+    serverUrl: serverType === "remote" ? (url ?? "") : "",
+    authMethod: serverType === "remote" ? remoteAuth.authMethod : "none",
+    includeBearerPrefix:
+      serverType === "remote" ? remoteAuth.includeBearerPrefix : true,
+    authHeaderName: serverType === "remote" ? remoteAuth.authHeaderName : "",
+    additionalHeaders:
+      serverType === "remote" ? remoteAuth.additionalHeaders : [],
+    oauthConfig: undefined,
+    enterpriseManagedConfig: null,
+    localConfig:
+      serverType === "remote"
+        ? undefined
+        : {
+            command: command ?? "",
+            arguments: args.join("\n"),
+            environment: mapEnvironment(
+              serverConfig.env ?? serverConfig.environment,
+              inputsById,
+            ),
+            envFrom: [],
+            dockerImage: getString(serverConfig.docker_image) ?? "",
+            transportType: "stdio",
+            httpPort: "",
+            httpPath: "/mcp",
+            serviceAccount: "",
+            imagePullSecrets: [],
+          },
+    deploymentSpecYaml: "",
+    originalDeploymentSpecYaml: "",
+    oauthClientSecretVaultPath: "",
+    oauthClientSecretVaultKey: "",
+    localConfigVaultPath: "",
+    localConfigVaultKey: "",
+    labels: [],
+    scope: "personal",
+    teams: [],
+    environmentId: null,
+  };
+}
 
 // Transform function to convert form values to API format
 export function transformFormToApiData(
